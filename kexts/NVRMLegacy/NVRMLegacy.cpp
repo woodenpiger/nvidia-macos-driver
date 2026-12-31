@@ -33,7 +33,11 @@
 #include "nvrml_policy.h"
 #include "nvrml_rom.h"
 #include "nvrml_screens.h"
+#include "nvrml_scanout.h"
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
+#include <IOKit/IODeviceMemory.h>
 
 extern "C" {
 #include "nvtypes.h"
@@ -300,8 +304,18 @@ private:
 
     static void waitForRm(void *self, wait_result_t);
     void claim(NvU32 gpu);
+    bool hasActiveDisplay(unsigned *outTotal = nullptr, unsigned *outActive = nullptr,
+                          unsigned *outConnected = nullptr, unsigned *outDead = nullptr);
+    void logDisplays();
     IOReturn releaseScreens();
+    IOReturn scanoutInfo(struct NVRMVramRequest *r, IOService *fbSvc, bool refresh);
+    void releaseScanout();
     bool fScreensOut = false;           // under fLock
+    // Cached write-combined CPU mapping of the active NVDA framebuffer scan-out (guarded by fAccelLock).
+    IOFramebuffer *fScanFb = nullptr;
+    IOMemoryMap *fScanMap = nullptr;
+    uint64_t fScanPhys = 0, fScanBytes = 0;
+    uint32_t fScanWidth = 0, fScanHeight = 0, fScanPitch = 0;
     volatile bool fReady = false;       // the RM has the card; before that no call may reach the RM
     volatile bool fStop = false, fWaiting = false;
 };
@@ -362,8 +376,24 @@ static void supplyRom(IOPCIDevice *pci)
     OSSafeReleaseNULL(held);
 }
 
+// Emergency kill-switch for safe bring-up: honors -nvoff, -nvrmloff, or NVRAM nullmoth-remove.
+// Deliberately does NOT read NVRM's nullmoth-nv-starts counter (single-GPU legacy setups have no NVRMFB to clear it).
+static bool nvrml_driver_off(void)
+{
+    char arg[8];
+    if (PE_parse_boot_argn("-nvoff", arg, sizeof arg) || PE_parse_boot_argn("-nvrmloff", arg, sizeof arg))
+        return true;
+    IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!options) return false;
+    OSObject *flag = options->copyProperty("nullmoth-remove");
+    options->release();
+    if (flag) { flag->release(); return true; }
+    return false;
+}
+
 IOService *NVRMLegacyRom::probe(IOService *provider, SInt32 *)
 {
+    if (nvrml_driver_off()) return nullptr;
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci || pci->getProperty("nvrml-rom")) return nullptr;
     supplyRom(pci);
@@ -389,6 +419,7 @@ static NvU32 attachedGpu(NvU32 bus)
 
 bool NVRMLegacy::start(IOService *provider)
 {
+    if (nvrml_driver_off()) { LOG("disabled by boot-arg (-nvoff / -nvrmloff) or nullmoth-remove"); return false; }
     if (!IOService::start(provider)) return false;
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
@@ -399,6 +430,12 @@ bool NVRMLegacy::start(IOService *provider)
     if (gChanValve) LOG("nvrmlchan=%u: GPU channels for every account (%s)", gChanValve,
                         gChanValve == 1 ? "physical-mode copies denied" : "the RM's own channel privilege");
     setName("NVRMLegacy");
+    // Tag the PCI device immediately so NVAccel sees that this card uses the legacy bridge even on desktop cards
+    // without ACPI _ROM (avoids the 30-second matching-thread deadlock before WindowServer brings up the 387 RM).
+    fPci->setProperty("nvrml-bridge", kOSBooleanTrue);
+    LOG("starting on %04x:%04x bus %u (waiting asynchronously for 387 RM)",
+        fPci->configRead16(kIOPCIConfigVendorID), fPci->configRead16(kIOPCIConfigDeviceID),
+        (unsigned)fPci->getBusNumber());
     // The RM brings the card up when WindowServer first opens the web driver's framebuffer, and WindowServer starts only
     // when every driver's start() has returned. Waiting here would hold up the very thing waited for.
     thread_t t = nullptr;
@@ -429,6 +466,7 @@ void NVRMLegacy::claim(NvU32 gpu)
 {
     LOG("NVIDIA's RM started the card, GPU id 0x%x", gpu);
     fPci->setProperty("nvrml-gpu-id", gpu, 32);
+    logDisplays();
     joinPower();
     fReady = true;
     registerService();
@@ -451,8 +489,15 @@ void NVRMLegacy::joinPower()
         { kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
     };
     uint32_t on = 1;
-    PE_parse_boot_argn("nvrmlsleep", &on, sizeof on);
+    const bool explicitOpt = PE_parse_boot_argn("nvrmlsleep", &on, sizeof on);
     if (!on) { setProperty("nvrml-sleep", "off (nvrmlsleep=0)"); LOG("sleep: off, the card is lost when the Mac sleeps"); return; }
+    // On desktop cards driving a real display (e.g. GTX 970), NVIDIA's own active NVDA framebuffer already owns power
+    // management; custom save/restore is unproven on display-active cards, so stay out unless nvrmlsleep=1 is explicit.
+    if (!explicitOpt && hasActiveDisplay()) {
+        setProperty("nvrml-sleep", "off (active display; pass nvrmlsleep=1 to opt in)");
+        LOG("sleep: skipped on active-display GPU so 387 NVDA keeps display power control (pass nvrmlsleep=1 to opt in)");
+        return;
+    }
     PMinit();
     fPci->joinPMtree(this);
     registerPowerDriver(this, states, 2);
@@ -687,6 +732,55 @@ struct NvrmlFbPeek : public IOFramebuffer {      // reads two flags the family k
     static bool isOpened(IOFramebuffer *fb) { return ((NvrmlFbPeek *)fb)->opened; }
 };
 
+static bool nvrmlFbHasDisplay(IOService *fb)
+{
+    bool found = false;
+    if (OSIterator *it = fb ? fb->getChildIterator(gIOServicePlane) : nullptr) {
+        while (!found) {
+            IORegistryEntry *c = OSDynamicCast(IORegistryEntry, it->getNextObject());
+            if (!c) break;
+            found = c->metaCast("IODisplayConnect") != nullptr;
+        }
+        it->release();
+    }
+    return found;
+}
+
+bool NVRMLegacy::hasActiveDisplay(unsigned *outTotal, unsigned *outActive, unsigned *outConnected, unsigned *outDead)
+{
+    unsigned total = 0, active = 0, connected = 0, dead = 0;
+    if (OSIterator *it = fPci ? IORegistryIterator::iterateOver(fPci, gIOServicePlane, kIORegistryIterateRecursively) : nullptr) {
+        while (OSObject *o = it->getNextObject()) {
+            IOFramebuffer *fb = OSDynamicCast(IOFramebuffer, o);
+            if (!fb) continue;
+            total++;
+            const bool isDead = NvrmlFbPeek::isDead(fb);
+            const bool isOpen = NvrmlFbPeek::isOpened(fb);
+            const bool hasDisp = nvrmlFbHasDisplay(fb);
+            if (isDead) dead++;
+            if (isOpen && !isDead) active++;
+            if (hasDisp) connected++;
+        }
+        it->release();
+    }
+    if (outTotal) *outTotal = total;
+    if (outActive) *outActive = active;
+    if (outConnected) *outConnected = connected;
+    if (outDead) *outDead = dead;
+    return active > 0 || connected > 0;
+}
+
+void NVRMLegacy::logDisplays()
+{
+    unsigned total = 0, active = 0, connected = 0, dead = 0;
+    hasActiveDisplay(&total, &active, &connected, &dead);
+    char summary[96];
+    snprintf(summary, sizeof summary, "%u fb(s): %u active, %u display, %u dead", total, active, connected, dead);
+    setProperty("nvrml-displays", summary);
+    LOG("displays on %04x:%04x: %s",
+        fPci->configRead16(kIOPCIConfigVendorID), fPci->configRead16(kIOPCIConfigDeviceID), summary);
+}
+
 struct NvrmlGate : public IOWorkLoop {
     static void close(IOWorkLoop *w) { ((NvrmlGate *)w)->closeGate(); }
     static void open(IOWorkLoop *w)  { ((NvrmlGate *)w)->openGate(); }
@@ -788,9 +882,147 @@ void NVRMLegacy::stop(IOService *provider)
     waitForStep(40);
     OSSafeReleaseNULL(fRegs);
     if (fRun) { IOFree(fRun, fRunCount * sizeof *fRun); fRun = nullptr; fRunCount = 0; }
-    if (fAccelLock) { IOLockLock(fAccelLock); if (!lost()) fAccel.stop(); IOLockUnlock(fAccelLock); IOLockFree(fAccelLock); fAccelLock = nullptr; }
+    if (fAccelLock) {
+        IOLockLock(fAccelLock);
+        releaseScanout();
+        if (!lost()) fAccel.stop();
+        IOLockUnlock(fAccelLock);
+        IOLockFree(fAccelLock);
+        fAccelLock = nullptr;
+    }
     if (fLock) { IOLockFree(fLock); fLock = nullptr; }
     IOService::stop(provider);
+}
+
+void NVRMLegacy::releaseScanout()
+{
+    OSSafeReleaseNULL(fScanMap);
+    OSSafeReleaseNULL(fScanFb);
+    fScanPhys = 0;
+    fScanBytes = 0;
+    fScanWidth = 0;
+    fScanHeight = 0;
+    fScanPitch = 0;
+}
+
+// Exposes an active 387 web-driver framebuffer's live linear scan-out to NVAccel's copy-to-scanout path.
+// Hot path (refresh == false) serves the cached WC mapping under fAccelLock without calling into IOGraphicsFamily.
+// Cold/refresh path queries IOFramebuffer unlocked first, then updates the WC cache under fAccelLock.
+// Returns CPU-only kva with phys=0 so NVAccel copies composited frames without treating web-driver-owned display
+// memory as an NVRMFB-managed NVVidMemory allocation.
+IOReturn NVRMLegacy::scanoutInfo(struct NVRMVramRequest *r, IOService *fbSvc, bool refresh)
+{
+    if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
+    IOFramebuffer *fb = OSDynamicCast(IOFramebuffer, fbSvc);
+    if (!fb) { LOG("scanout: target service is not an IOFramebuffer"); return kIOReturnBadArgument; }
+
+    IOLockLock(fAccelLock);
+    if (!gate(fAccelLock)) { IOLockUnlock(fAccelLock); return kIOReturnNotReady; }
+    if (nvrml_scanout_fast_hit(fScanFb, fScanMap, fb, refresh)) {
+        r->kva = (void *)fScanMap->getVirtualAddress();
+        r->phys = 0;
+        r->actualSize = 0;
+        r->width = fScanWidth;
+        r->height = fScanHeight;
+        r->pitch = fScanPitch;
+        r->flags = 0;
+        IOLockUnlock(fAccelLock);
+        return kIOReturnSuccess;
+    }
+    IOLockUnlock(fAccelLock);
+
+    // Verify the framebuffer belongs to this PCI card (unlocked).
+    bool mine = false;
+    IORegistryEntry *e = fb->getProvider();
+    for (int up = 0; e && up < 8; up++) {
+        if (e == fPci) { mine = true; break; }
+        e = e->getParentEntry(gIOServicePlane);
+    }
+    if (!mine) { LOG("scanout: framebuffer %s does not sit under this PCI card", fb->getName()); return kIOReturnBadArgument; }
+
+    IODisplayModeID mode = 0;
+    IOIndex depth = 0;
+    IOReturn mr = fb->getCurrentDisplayMode(&mode, &depth);
+    if (mr != kIOReturnSuccess) {
+        LOG("scanout: %s getCurrentDisplayMode failed (0x%x)", fb->getName(), (unsigned)mr);
+        return kIOReturnNotReady;
+    }
+    IOPixelInformation pi;
+    bzero(&pi, sizeof pi);
+    mr = fb->getPixelInformation(mode, depth, kIOFBSystemAperture, &pi);
+    if (mr != kIOReturnSuccess) {
+        LOG("scanout: %s getPixelInformation(mode %d, depth %d) failed (0x%x)", fb->getName(), (int)mode, (int)depth, (unsigned)mr);
+        return kIOReturnNotReady;
+    }
+    IODeviceMemory *ap = fb->getApertureRange(kIOFBSystemAperture);
+    if (!ap) {
+        LOG("scanout: %s getApertureRange(kIOFBSystemAperture) returned NULL", fb->getName());
+        return kIOReturnNotReady;
+    }
+    const uint64_t phys = (uint64_t)ap->getPhysicalAddress();
+    const uint64_t apLen = (uint64_t)ap->getLength();
+    ap->release();
+
+    NvrmlScanoutGeom g = {};
+    const char *why = nullptr;
+    if (!nvrml_scanout_validate(phys, apLen, (uint32_t)pi.activeWidth, (uint32_t)pi.activeHeight,
+                                (uint32_t)pi.bytesPerRow, (uint32_t)pi.bitsPerPixel, &g, &why)) {
+        LOG("scanout: %s rejected (%s): mode %d depth %d %ux%u pitch %u bpp %u phys 0x%llx apLen %llu",
+            fb->getName(), why ? why : "invalid", (int)mode, (int)depth,
+            (unsigned)pi.activeWidth, (unsigned)pi.activeHeight, (unsigned)pi.bytesPerRow, (unsigned)pi.bitsPerPixel,
+            (unsigned long long)phys, (unsigned long long)apLen);
+        return kIOReturnUnsupported;
+    }
+
+    IOLockLock(fAccelLock);
+    if (!gate(fAccelLock)) { IOLockUnlock(fAccelLock); return kIOReturnNotReady; }
+    if (!fScanMap || !nvrml_scanout_cache_matches(fScanFb, fScanPhys, fScanBytes, fb, g.phys, g.bytes)) {
+        releaseScanout();
+        // Match NMGopFB: fix write-combining cache mode when creating the descriptor (kIOMemoryBufferCacheShift = 28).
+        const IOOptionBits kCacheShift = 28;
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
+            (mach_vm_address_t)g.phys, (mach_vm_size_t)g.bytes,
+            kIODirectionInOut | kIOMemoryMapperNone | (kIOWriteCombineCache << kCacheShift), TASK_NULL);
+        IOMemoryMap *map = md ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        if (md) md->release();
+        if (!map || !map->getVirtualAddress()) {
+            OSSafeReleaseNULL(map);
+            LOG("scanout: %s WC mapping failed for phys 0x%llx (%llu B)",
+                fb->getName(), (unsigned long long)g.phys, (unsigned long long)g.bytes);
+            IOLockUnlock(fAccelLock);
+            return kIOReturnVMError;
+        }
+        const volatile uint32_t *px = (const volatile uint32_t *)map->getVirtualAddress();
+        const uint64_t words = g.bytes / 4u;
+        const uint32_t s0 = px[0];
+        const uint32_t s1 = words > 1 ? px[words / 2u] : s0;
+        const uint32_t s2 = words > 2 ? px[words - 1u] : s0;
+        if (nvrml_scanout_all_ones(s0, s1, s2))
+            LOG("scanout: WARNING %s phys 0x%llx sampled all 0xffffffff (white screen or undecoded BAR)",
+                fb->getName(), (unsigned long long)g.phys);
+        fb->retain();
+        fScanFb = fb;
+        fScanMap = map;
+        fScanPhys = g.phys;
+        fScanBytes = g.bytes;
+        fScanWidth = g.width;
+        fScanHeight = g.height;
+        fScanPitch = g.pitch;
+        LOG("scanout: %s mapped WC mode %d depth %d -> %ux%u pitch %u bpp %u phys 0x%llx (%llu B, apLen %llu B) kva %p (samples 0x%08x/0x%08x/0x%08x)",
+            fb->getName(), (int)mode, (int)depth, g.width, g.height, g.pitch, (unsigned)pi.bitsPerPixel,
+            (unsigned long long)g.phys, (unsigned long long)g.bytes, (unsigned long long)apLen,
+            (void *)fScanMap->getVirtualAddress(), s0, s1, s2);
+    }
+
+    r->kva = (void *)fScanMap->getVirtualAddress();
+    r->phys = 0;
+    r->actualSize = 0;
+    r->width = fScanWidth;
+    r->height = fScanHeight;
+    r->pitch = fScanPitch;
+    r->flags = 0;
+    IOLockUnlock(fAccelLock);
+    return kIOReturnSuccess;
 }
 
 IOReturn NVRMLegacy::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
@@ -856,7 +1088,11 @@ IOReturn NVRMLegacy::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
         IOLockUnlock(fAccelLock);
         return r;
     }
-    // Anything else (nvFlipToSurface, nvScanoutInfo, ...) gets IOService's answer: unsupported.
+    if (fn && p1 && fAccelLock && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)) {
+        if (!fReady || lost()) return kIOReturnNotReady;
+        return scanoutInfo((struct NVRMVramRequest *)p1, (IOService *)p2, p3 != nullptr);
+    }
+    // Anything else (nvFlipToSurface, ...) gets IOService's answer: unsupported.
     return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
 }
 

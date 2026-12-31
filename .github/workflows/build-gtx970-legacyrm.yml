@@ -1,0 +1,115 @@
+name: Build GTX 970 LegacyRM Kit (macOS 26)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_nvk:
+        description: 'Also build legacy Maxwell libvulkan_nouveau.dylib (Mesa 26.3, adds ~15 min)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build-kexts:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Run Maxwell / GTX 970 host unit tests (C++17 + repo guards)
+        run: |
+          python3 tools/test_gtx970_single_gpu.py
+          python3 tools/preflight_gtx970_efi.py --self-test
+          python3 tools/test_headless_webdriver_fb.py
+          python3 tools/test_nvrml_r387.py
+          python3 tools/test_nvrml_rom.py
+          python3 tools/test_nvrml_screens.py
+          python3 tools/test_nvrml_sleep.py
+          python3 tools/test_legacyrm_driver_check.py
+          python3 tools/check_accel_resolution.py
+          python3 tools/test_sysctl_allowlist.py
+          python3 tools/test_nvaccel_log_volume.py
+
+      - name: Fetch NVIDIA open-gpu-kernel-modules 610.57.04 headers
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          curl -fL --retry 3 \
+            -o "$RUNNER_TEMP/ogkm610.tar.gz" \
+            https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/610.57.04.tar.gz
+          tar -xzf "$RUNNER_TEMP/ogkm610.tar.gz" -C "$RUNNER_TEMP/src"
+
+      - name: Build NVRMLegacy.kext, NVAccel.kext (macOS 26), and legacyrm kext set
+        run: |
+          bash build/build_gtx970_kit.sh \
+            --ogkm "$RUNNER_TEMP/src/open-gpu-kernel-modules-610.57.04" \
+            --out "$RUNNER_TEMP/out" \
+            --skip-nvk
+
+      - name: Upload kext artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtx970-macos26-kexts
+          path: |
+            ${{ runner.temp }}/out/legacyrm-set
+            ${{ runner.temp }}/out/nvrmlegacy/NVRMLegacy.kext
+            ${{ runner.temp }}/out/nvaccel-26/NVAccel.kext
+
+  build-legacy-nvk:
+    if: ${{ inputs.build_nvk }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install NVK build toolchain (Homebrew + Rust x86_64)
+        run: |
+          brew install meson ninja llvm spirv-llvm-translator glslang pkg-config rust-bindgen cbindgen
+          python3 -m pip install --break-system-packages mako pyyaml
+          rustup target add x86_64-apple-darwin
+
+      - name: Fetch OGKM 610.57.04 and Mesa commit from nvk/MESA_BASE
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          curl -fL --retry 3 \
+            -o "$RUNNER_TEMP/ogkm610.tar.gz" \
+            https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/610.57.04.tar.gz
+          tar -xzf "$RUNNER_TEMP/ogkm610.tar.gz" -C "$RUNNER_TEMP/src"
+          BASE=$(cat nvk/MESA_BASE)
+          git init "$RUNNER_TEMP/src/mesa"
+          git -C "$RUNNER_TEMP/src/mesa" remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+          git -C "$RUNNER_TEMP/src/mesa" fetch --depth 1 origin "$BASE"
+          git -C "$RUNNER_TEMP/src/mesa" checkout --detach FETCH_HEAD
+
+      - name: Build Maxwell legacy libvulkan_nouveau.dylib
+        run: |
+          LLVM_PREFIX=$(brew --prefix llvm)
+          SPIRV_PREFIX=$(brew --prefix spirv-llvm-translator)
+          export NVK_PATH="$LLVM_PREFIX/bin:$SPIRV_PREFIX/bin:$HOME/.cargo/bin"
+          export PKG_CONFIG_PATH="$SPIRV_PREFIX/lib/pkgconfig:$LLVM_PREFIX/lib/pkgconfig"
+          export NVK_FLOOR="15.0"
+          export NVK_EXTRA_PATCHES="nvk-legacy-rm nvk-legacy-maxwell nvk-copy-up nvk-copy-back nvk-load-cache"
+          export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $(xcrun --show-sdk-path)"
+          bash build/build_nvk.sh \
+            "$RUNNER_TEMP/src/mesa" \
+            "$RUNNER_TEMP/src/open-gpu-kernel-modules-610.57.04" \
+            "$RUNNER_TEMP/nvk-out" \
+            3.1
+          shasum -a 256 "$RUNNER_TEMP/nvk-out/libvulkan_nouveau.dylib" > "$RUNNER_TEMP/nvk-out/SHA256.txt"
+
+      - name: Upload legacy Maxwell NVK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtx970-macos26-legacy-nvk
+          path: |
+            ${{ runner.temp }}/nvk-out/libvulkan_nouveau.dylib
+            ${{ runner.temp }}/nvk-out/SHA256.txt

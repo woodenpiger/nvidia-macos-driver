@@ -91,6 +91,7 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
 #include "nm_hybrid.h"
 #include "nm_hybrid_abi.h"
 #include "nm_hybrid_p2p.h"
+#include "nvaccel_legacy_fb.h"
 
 // ---- GPU core temperature, published into PerformanceStatistics -------------
 // Same register the out-of-tree NvidiaSensor.kext reads. nouveau's gp100_temp_get() reads
@@ -141,6 +142,8 @@ static SInt64 gCntFlatHeld;
 static struct nmh_flat gFlat[5];
 static int gNmHybridP2P = 0;   // boot-arg nmhybridp2p (nm_hybrid_p2p.h): 0 off, 1 known-good host bridges, 2 forced; default off
 static int gNmHybrid = 0;   // boot-arg nmhybrid (nm_hybrid.h): 0 off, 1 copy, 2 import; default off
+static int gNvLegacyScanout = 0;     // boot-arg nvrml_scanout=1: watch & bind active 387 NVDA framebuffers for single-GPU desktop
+static int gNvLegacyFullCopy = 0;    // debug.nvaccel_legacy_fullcopy=1: bypass dirty-pixel shadow copy on NVDA scanout
 #ifdef NMX_ACCEL
 SYSCTL_INT(_debug, OID_AUTO, nmxaccel_headless, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNvHeadless, 0,
            "1 = AMD/Intel Metal device for apps; frames are copied to the framebuffer WindowServer draws");
@@ -362,6 +365,7 @@ public:
     IONotifier *fFBNote = nullptr;
     IONotifier *fIntelNote = nullptr;
     IONotifier *fGopNote = nullptr;     // NMGopFB: an AMD integrated GPU's panel, published as head 4 with the hybrid switch on
+    IONotifier *fLegacyNote = nullptr;  // 387 web driver NVDA framebuffer (when nvrml_scanout=1)
     static NVAccel *gAccel;                // the primary card's accelerator: what the single-card code paths read
     static NvrmDevTab<NVAccel> gAccelTab;  // every accelerator (more than the primary only with nvmultigpu=1)
     static NvrmStartGate gAccelGate;
@@ -735,11 +739,123 @@ public:
         if (after > before) { onCountGrewLocked(); return true; }
         return false;
     }
+    static bool isLegacyWebFB(IOService *fb) {
+        return fb && fb->metaCast("NVDA") != nullptr;
+    }
+    bool framebufferOnThisPCI(IOService *fb) const {
+        if (!fb || !fPCI) return false;
+        IORegistryEntry *e = fb->getProvider();
+        for (int up = 0; e && up < 8; up++) {
+            if (e == fPCI) return true;
+            e = e->getParentEntry(gIOServicePlane);
+        }
+        return false;
+    }
+    // Binds one display-connected 387 web-driver NVDA framebuffer into the first free slot 0..3.
+    bool adoptLegacyWebFB(IOService *fb, const char *why) {
+        if (!fb || !isLegacyWebFB(fb) || !framebufferOnThisPCI(fb)) return false;
+        if (!framebufferHasDisplay(fb)) {
+            ALOG("legacy-fb(%s): skipping %s (no IODisplayConnect attached)", why, fb->getName());
+            return false;
+        }
+        for (unsigned i = 0; i < 4; i++) {
+            if (fFBs[i] == fb) {
+                ALOG("legacy-fb(%s): %s already slotted at head %u", why, fb->getName(), i);
+                return true;
+            }
+        }
+        uint32_t occ = 0;
+        for (unsigned i = 0; i < 4; i++) if (fFBs[i]) occ |= (1u << i);
+        const int slot = nvaccel_legacy_pick_slot(occ, 4);
+        if (slot < 0) {
+            ALOG("legacy-fb(%s): no free head slot (0..3) for %s", why, fb->getName());
+            return false;
+        }
+        fb->retain();
+        if (!OSCompareAndSwapPtr(nullptr, fb, (void *volatile *)&fFBs[slot])) {
+            fb->release();
+            return false;
+        }
+        OSBitOrAtomic(1u << slot, &gNvHeadsPublished);
+        if (slot == 0) {
+            fb->retain();
+            if (!OSCompareAndSwapPtr(nullptr, fb, (void *volatile *)&fFB)) fb->release();
+        }
+        ALOG("legacy-fb(%s): adopted active 387 framebuffer %s (%s) into head %d (fFB=%p)",
+             why, fb->getName(), fb->getMetaClass()->getClassName(), slot, fFB);
+        // Probe scan-out right away (refresh=true) so field logs immediately show geometry, physical mapping and any failure reason.
+        struct NVRMVramRequest q;
+        for (unsigned i = 0; i < sizeof q; i++) ((volatile unsigned char *)&q)[i] = 0;
+        q.version = NVRM_VRAM_ABI_VERSION;
+        IOReturn sr = askFramebufferForScanout(&q, fb, true);
+        if (sr == kIOReturnSuccess)
+            ALOG("legacy-fb(%s): head %d scanout READY %ux%u pitch %u kva %p (phys 0x%llx)",
+                 why, slot, q.width, q.height, q.pitch, q.kva, (unsigned long long)q.phys);
+        else
+            ALOG("legacy-fb(%s): head %d scanout probe returned 0x%x (will retry on pipe transaction)",
+                 why, slot, (unsigned)sr);
+        return true;
+    }
+    static bool legacyFbPublished(void *target, void *ref, IOService *newService, IONotifier *note) {
+        (void)ref; (void)note;
+        NVAccel *me = (NVAccel *)target;
+        if (!me || !newService) return true;
+        if (me->fRegLock) IOLockLock(me->fRegLock);
+        me->adoptLegacyWebFB(newService, "notify");
+        if (me->fRegLock) IOLockUnlock(me->fRegLock);
+        return true;
+    }
+    unsigned scanLegacyWebFramebuffers(const char *why) {
+        unsigned added = 0;
+        if (fRegLock) IOLockLock(fRegLock);
+        if (OSIterator *it = getMatchingServices(serviceMatching("NVDA"))) {
+            unsigned seen = 0;
+            while (OSObject *o = it->getNextObject()) {
+                IOService *s = OSDynamicCast(IOService, o);
+                if (!s) continue;
+                seen++;
+                if (adoptLegacyWebFB(s, why)) added++;
+            }
+            it->release();
+            ALOG("legacy-fb(%s): scanned %u NVDA framebuffers, active bound=%u (published mask 0x%x)",
+                 why, seen, added, gNvHeadsPublished);
+        } else {
+            ALOG("legacy-fb(%s): no NVDA framebuffers found in registry", why);
+        }
+        if (fRegLock) IOLockUnlock(fRegLock);
+        return added;
+    }
+    // Safe runtime trigger (debug.nvaccel_legacy_headless=1) for single-GPU Maxwell/Pascal desktops:
+    // run after WindowServer is already up on NVDA so new Metal apps get the GPU without disturbing WindowServer.
+    IOReturn enableLegacySingleHeadless() {
+        if (fRegLock) IOLockLock(fRegLock);
+        IOService *rm = locateNVRM();
+        const bool isLegacy = rm && !strcmp(rm->getMetaClass()->getClassName(), "NVRMLegacy");
+        const NvAccelLegacyHeadlessResult res = nvaccel_legacy_check_single_headless(
+            isLegacy, fFB != nullptr, gNvAccelArmed != 0, fMetalPlugin != nullptr, getProperty("MetalPluginName") != nullptr);
+        IOReturn ret = kIOReturnSuccess;
+        if (res == kLegacyHeadlessEnable) {
+            setProperty("MetalPluginName", fMetalPlugin);
+            setProperty("NVAccelHeadless", kOSBooleanTrue);
+            gNvHeadless = 1;
+            ALOG("legacy-headless: MetalPluginName restored WITHOUT arming (single-GPU safe mode): "
+                 "new Metal apps can now use GTX/Maxwell/Pascal while the running WindowServer stays on NVDA");
+        } else {
+            const char *reason = res == kLegacyHeadlessNotLegacy ? "card is not driven by NVRMLegacy"
+                               : res == kLegacyHeadlessAlreadyArmed ? "display head already bound or accelerator armed"
+                               : res == kLegacyHeadlessNoPlugin ? "no withheld MetalPluginName"
+                               : "MetalPluginName is already published";
+            ALOG("legacy-headless: refused (%s)", reason);
+            ret = res == kLegacyHeadlessAlreadyShown ? kIOReturnSuccess : kIOReturnNotReady;
+        }
+        if (fRegLock) IOLockUnlock(fRegLock);
+        return ret;
+    }
     const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
     // Who gives this accelerator VRAM and RM handles: this driver's framebuffer. NVRMLegacy's cards have none (NVIDIA's
     // web driver owns their outputs, and a laptop's second GPU has no output at all), so there the bridge serves them.
     IOService *memoryProvider() {
-        if (fFB) return fFB;
+        if (!nvaccel_legacy_use_rm_memory(fFB != nullptr, isLegacyWebFB(fFB))) return fFB;
 #ifdef NMX_ACCEL
         return nullptr;     // an AMD or Intel accelerator: no NVIDIA service to look for
 #endif
@@ -755,10 +871,15 @@ public:
         if (!fn) return kIOReturnNoMemory;
         return mem->callPlatformFunction(fn, false, r, nullptr, nullptr, nullptr);
     }
-    IOReturn askFramebufferForScanout(struct NVRMVramRequest *r, IOService *fb = nullptr) {
+    IOReturn askFramebufferForScanout(struct NVRMVramRequest *r, IOService *fb = nullptr, bool refresh = false) {
         if (!fb) fb = fFB;
         if (!fb) return kIOReturnNotAttached;
         if (!fSymScanout) fSymScanout = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_SCANOUT);
+        if (isLegacyWebFB(fb)) {
+            IOService *const mem = memoryProvider();
+            if (!mem) return kIOReturnNotAttached;
+            return mem->callPlatformFunction(fSymScanout, false, r, fb, (void *)(uintptr_t)(refresh ? 1u : 0u), nullptr);
+        }
         return fb->callPlatformFunction(fSymScanout, false, r, nullptr, nullptr, nullptr);
     }
     const OSSymbol *fSymScanout = nullptr;
@@ -900,7 +1021,9 @@ public:
             unsigned waited = 0;
             // On NVIDIA's web driver (NVRMLegacy) the RM comes up only once WindowServer runs, and WindowServer waits for
             // this start() to return. NVRMLegacy offers the card again when the RM has it.
-            if (pci->getProperty("nvrml-rom") && pci->getProperty("nvrm-claimed") != kOSBooleanTrue) {
+            if ((pci->getProperty("nvrml-rom") && pci->getProperty("nvrm-claimed") != kOSBooleanTrue) ||
+                nvaccel_legacy_skip_claim_wait(false, pci->getProperty("nvrml-bridge") != nullptr,
+                                               pci->getProperty("nvrm-claimed") == kOSBooleanTrue)) {
                 ALOG("NVRMLegacy has not claimed %04x:%04x yet - not starting now; offered again when it does",
                      pci->configRead16(0x00), pci->configRead16(0x02));
                 return false;
@@ -977,6 +1100,15 @@ public:
                     fGopNote = addMatchingNotification(gIOFirstPublishNotification, gm, &NVAccel::fbPublished, this, nullptr, 0);
                     gm->release();
                     ALOG("watching for a firmware-framebuffer panel (NMGopFB) -> notifier %p", fGopNote);
+                }
+                { uint32_t ls = 0; if (PE_parse_boot_argn("nvrml_scanout", &ls, sizeof ls) && ls) gNvLegacyScanout = 1; }
+                if (gNvLegacyScanout) {
+                    if (OSDictionary *lm = serviceMatching("NVDA")) {
+                        fLegacyNote = addMatchingNotification(gIOFirstPublishNotification, lm, &NVAccel::legacyFbPublished, this, nullptr, 0);
+                        lm->release();
+                        ALOG("legacy-fb: nvrml_scanout=1 watching for active 387 NVDA framebuffers -> notifier %p", fLegacyNote);
+                    }
+                    scanLegacyWebFramebuffers("start");
                 }
                 nvaccelInstallSysctl();
                 if (getProperty("MetalPluginName")) {
@@ -1221,7 +1353,7 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
     struct NVRMVramRequest r;
     for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
     r.version = NVRM_VRAM_ABI_VERSION;
-    IOReturn ret = a->askFramebufferForScanout(&r, fb);
+    IOReturn ret = a->askFramebufferForScanout(&r, fb, true);
     if (ret == kIOReturnSuccess && r.kva && !r.phys) {
         // Another GPU's panel (NMIntelFB on a laptop without a MUX): its scanout is Intel memory with a CPU mapping and
         // no NVIDIA VRAM address. No vidmem may stand for it (addToAperture/getApertureMemoryDescriptor would hand
@@ -1623,9 +1755,12 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         ownedDone = nvAccelHybridOwned(fb, head, src, w, h, pitch, from10, q.pitch);
     if (ownedDone) {
         OSAddAtomic64(1, &gCntHyOwned);
-    } else if (gNmHybrid >= NMH_COPY && !q.phys && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
-        && (srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R)) {
-        // another GPU's panel (nm_hybrid.h): store only the pixels that changed since the previous frame
+    } else if (((gNmHybrid >= NMH_COPY && !q.phys && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
+                 && (srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R))
+                || nvaccel_legacy_use_dirty_copy(NVAccel::isLegacyWebFB(fb), gNvLegacyFullCopy != 0,
+                                                 q.phys != 0, dst30 != 0,
+                                                 srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R))) {
+        // another GPU's panel (nm_hybrid.h) or a 387 NVDA WC scan-out: store only the pixels that changed since the previous frame
         struct nmh_shadow *sh = nvAccelHybridShadow(head, w, h);
         nvAccelHybridHome(fb, head);
         struct nmh_stats st;
@@ -1703,6 +1838,34 @@ static int nvaccelfb_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_debug, OID_AUTO, nvaccelfb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             NULL, 0, nvaccelfb_sysctl, "I",
             "register the NVIDIA framebuffer with the accelerator display machine (1 = found_framebuffer, 2 = family sweep)");
+static int nvaccel_legacy_headless_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gNvHeadless;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    NVAccel *a = NVAccel::forDisplay();
+    if (!a) return ENXIO;
+    if (!v) return 0;
+    return a->enableLegacySingleHeadless() == kIOReturnSuccess ? 0 : EAGAIN;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvaccel_legacy_headless, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, nvaccel_legacy_headless_sysctl, "I",
+            "1 = expose MetalPluginName in headless mode on a single-GPU NVRMLegacy desktop (safe after WindowServer starts)");
+static int nvaccel_legacy_fb_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = (int)(gNvHeadsPublished & 0xFu);
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    NVAccel *a = NVAccel::forDisplay();
+    if (!a) return ENXIO;
+    if (!v) return 0;
+    return a->scanLegacyWebFramebuffers("sysctl") > 0 ? 0 : ENODEV;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvaccel_legacy_fb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, nvaccel_legacy_fb_sysctl, "I",
+            "1 = bind active 387 web-driver NVDA framebuffers to NVAccel heads 0..3 for single-GPU desktop acceleration");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_legacy_fullcopy, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvLegacyFullCopy, 0,
+           "1 = force full-frame copies on 387 NVDA scan-out instead of dirty-pixel shadow copies");
 #define NVACCEL_CNT(nm, var, desc) SYSCTL_QUAD(_debug, OID_AUTO, nm, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&var, desc)
 NVACCEL_CNT(nvaccel_vm_alloc,         gCntVmAlloc,        "NVVidMemory::allocPhysical successes");
 NVACCEL_CNT(nvaccel_vm_alloc_bytes,   gCntVmAllocBytes,   "bytes of VRAM granted to NVVidMemory");
@@ -1902,6 +2065,9 @@ static void nvaccelInstallSysctl(void)
     gSysctlInstalled = true;
 #else
     sysctl_register_oid(&sysctl__debug_nvaccelfb);
+    sysctl_register_oid(&sysctl__debug_nvaccel_legacy_headless);
+    sysctl_register_oid(&sysctl__debug_nvaccel_legacy_fb);
+    sysctl_register_oid(&sysctl__debug_nvaccel_legacy_fullcopy);
     sysctl_register_oid(&sysctl__debug_nvaccel_headless);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc);       sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc);     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc_bytes);
