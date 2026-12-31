@@ -192,11 +192,19 @@ jobs:
             -o "$RUNNER_TEMP/ogkm610.tar.gz" \
             https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/610.57.04.tar.gz
           tar -xzf "$RUNNER_TEMP/ogkm610.tar.gz" -C "$RUNNER_TEMP/src"
-          BASE=$(cat nvk/MESA_BASE)
+          BASE=$(tr -d ' \r\n' < nvk/MESA_BASE)
+          FULL=$(curl -fsSL "https://gitlab.freedesktop.org/api/v4/projects/mesa%2Fmesa/repository/commits/$BASE" | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])" 2>/dev/null || true)
           git init "$RUNNER_TEMP/src/mesa"
           git -C "$RUNNER_TEMP/src/mesa" remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
-          git -C "$RUNNER_TEMP/src/mesa" fetch --depth 1 origin "$BASE"
+          if [ -n "$FULL" ]; then
+            echo "Resolved Mesa $BASE -> $FULL"
+            git -C "$RUNNER_TEMP/src/mesa" fetch --depth 1 origin "$FULL"
+          else
+            echo "Falling back to tag mesa-26.3.0-rc3"
+            git -C "$RUNNER_TEMP/src/mesa" fetch --depth 1 origin tag mesa-26.3.0-rc3
+          fi
           git -C "$RUNNER_TEMP/src/mesa" checkout --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/src/mesa" cat-file -e "$BASE^{commit}"
 
       - name: Prepare clean tool shim & SDK sysroot and build Maxwell legacy libvulkan_nouveau.dylib
         run: |
