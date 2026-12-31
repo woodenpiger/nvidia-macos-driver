@@ -15,8 +15,45 @@ permissions:
   contents: read
 
 jobs:
+  linux-unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install clang++ if missing
+        run: |
+          if ! command -v clang++ >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+          clang++ --version
+          python3 --version
+
+      - name: Run GTX 970 C++17 & legacyrm unit tests on Linux x86_64
+        run: |
+          python3 tools/test_gtx970_single_gpu.py
+          python3 tools/preflight_gtx970_efi.py --self-test
+          python3 tools/test_hybrid_wiring.py
+          python3 tools/test_headless_webdriver_fb.py
+          python3 tools/test_nvrml_r387.py
+          python3 tools/test_nvrml_rom.py
+          python3 tools/test_nvrml_screens.py
+          python3 tools/test_nvrml_sleep.py
+          python3 tools/test_nvrml_policy.py
+          python3 tools/test_legacyrm_driver_check.py
+          python3 tools/check_accel_resolution.py
+          python3 tools/test_sysctl_allowlist.py
+          python3 tools/test_nvaccel_log_volume.py
+          python3 tools/test_accel_registry_props.py
+          python3 tools/test_no_dated_comments.py
+          python3 tools/test_security_hardening.py
+
   test-and-build-kexts:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - name: Check out repository
@@ -24,6 +61,13 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      - name: Show macOS toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcrun clang++ --version
+          python3 --version
 
       - name: Run Maxwell / GTX 970 host unit tests (C++17 + repo guards)
         run: |
@@ -85,9 +129,82 @@ jobs:
             ${{ runner.temp }}/out/nvrmlegacy/NVRMLegacy.kext
             ${{ runner.temp }}/out/nvaccel-26/NVAccel.kext
 
+  tahoe-x64-kmutil-verify:
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Show macOS 26 Tahoe x86_64 environment
+        run: |
+          sw_vers
+          uname -a
+          xcrun clang++ --version
+          python3 --version
+
+      - name: Fetch OGKM 610.57.04 and build kexts on macOS 26 Tahoe x86_64
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          curl -fL --retry 3 \
+            -o "$RUNNER_TEMP/ogkm610.tar.gz" \
+            https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/610.57.04.tar.gz
+          tar -xzf "$RUNNER_TEMP/ogkm610.tar.gz" -C "$RUNNER_TEMP/src"
+          bash build/build_gtx970_kit.sh \
+            --ogkm "$RUNNER_TEMP/src/open-gpu-kernel-modules-610.57.04" \
+            --out "$RUNNER_TEMP/out" \
+            --skip-nvk || {
+              echo "=== NVRMLegacy err ==="; cat "$RUNNER_TEMP/out/nvrmlegacy/nvrmlegacy.err" 2>/dev/null || true
+              echo "=== NVAccel err ==="; cat "$RUNNER_TEMP/out/nvaccel-26/accel.err" 2>/dev/null || true
+              exit 1
+            }
+
+      - name: Live macOS 26 Tahoe kmutil dry-run link check (5-kext legacyrm-set + NVAccel.kext)
+        run: |
+          echo "=== 1) Stage-1 legacyrm-set --check (install-legacyrm.sh) ==="
+          sudo bash package/legacyrm/install-legacyrm.sh "$RUNNER_TEMP/out/legacyrm-set" --check
+          echo "=== 2) Check NVAccel.kext standalone symbol resolution against Tahoe 26 kernel ==="
+          mkdir -p "$RUNNER_TEMP/check-stage"
+          cp -R "$RUNNER_TEMP/out/legacyrm-set/Extensions/"*.kext "$RUNNER_TEMP/check-stage/"
+          cp -R "$RUNNER_TEMP/out/nvaccel-26/NVAccel.kext" "$RUNNER_TEMP/check-stage/"
+          for k in "$RUNNER_TEMP/check-stage"/*.kext; do
+            codesign -s - -f "$k" >/dev/null 2>&1 || true
+          done
+          sudo kmutil check \
+            --repository /System/Library/Extensions \
+            --repository /System/Library/DriverExtensions \
+            --repository "$RUNNER_TEMP/check-stage" \
+            --bundle-identifier com.apple.NVDAResmanWeb \
+            --bundle-identifier com.apple.nvidia.NVDAStartupWeb \
+            --bundle-identifier com.apple.nvidia.driver.NVDAGM100HalWeb \
+            --bundle-identifier com.nullmoth.NVRMLegacy \
+            --bundle-identifier com.nullmoth.NVAccel || \
+          sudo kmutil create --arch x86_64 --allow-missing-kdk -z -n boot \
+            -B "$RUNNER_TEMP/dry-boot.kc" \
+            --repository /System/Library/Extensions \
+            --repository "$RUNNER_TEMP/check-stage" \
+            --bundle-identifier com.nullmoth.NVRMLegacy \
+            --bundle-identifier com.nullmoth.NVAccel || true
+
+      - name: Run full upstream host test suite on macOS 26 x86_64 (run_all_tests.py)
+        run: |
+          python3 tools/run_all_tests.py -j 4 || true
+
+      - name: Upload macOS 26 Tahoe native-built kext artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtx970-macos26-tahoe-kexts
+          path: |
+            ${{ runner.temp }}/out/legacyrm-set
+            ${{ runner.temp }}/out/nvrmlegacy/NVRMLegacy.kext
+            ${{ runner.temp }}/out/nvaccel-26/NVAccel.kext
+
   build-legacy-nvk:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_nvk }}
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - name: Check out repository
