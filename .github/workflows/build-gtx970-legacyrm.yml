@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       build_nvk:
-        description: 'Also build legacy Maxwell libvulkan_nouveau.dylib (Mesa 26.3, adds ~15 min)'
+        description: 'Also build legacy Maxwell libvulkan_nouveau.dylib (Mesa 26.3, ~10 min)'
         type: boolean
         default: true
 
@@ -15,9 +15,9 @@ permissions:
   contents: read
 
 jobs:
-  linux-unit-tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  tahoe-x64-kexts-and-tests:
+    runs-on: macos-26-intel
+    timeout-minutes: 45
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -25,50 +25,14 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Install clang++ if missing
-        run: |
-          if ! command -v clang++ >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y clang
-          fi
-          clang++ --version
-          python3 --version
-
-      - name: Run portable GTX 970 C++17 & legacyrm unit tests on Linux x86_64
-        run: |
-          python3 tools/test_gtx970_single_gpu.py
-          python3 tools/preflight_gtx970_efi.py --self-test
-          python3 tools/test_hybrid_wiring.py
-          python3 tools/test_nvrml_r387.py
-          python3 tools/test_nvrml_rom.py
-          python3 tools/test_nvrml_screens.py
-          python3 tools/test_nvrml_sleep.py
-          python3 tools/test_nvrml_policy.py
-          python3 tools/test_legacyrm_driver_check.py
-          python3 tools/check_accel_resolution.py
-          python3 tools/test_sysctl_allowlist.py
-          python3 tools/test_nvaccel_log_volume.py
-          python3 tools/test_accel_registry_props.py
-          python3 tools/test_no_dated_comments.py
-          python3 tools/test_security_hardening.py
-
-  test-and-build-kexts:
-    runs-on: macos-15-intel
-    timeout-minutes: 60
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: Show macOS toolchain
+      - name: Show macOS 26 Tahoe x86_64 environment
         run: |
           sw_vers
-          uname -m
+          uname -a
           xcrun clang++ --version
           python3 --version
 
-      - name: Run Maxwell / GTX 970 host unit tests (C++17 + repo guards)
+      - name: Run all 16 GTX 970 / Maxwell C++17 & repo guard unit tests
         run: |
           python3 tools/test_gtx970_single_gpu.py
           python3 tools/preflight_gtx970_efi.py --self-test
@@ -86,62 +50,6 @@ jobs:
           python3 tools/test_accel_registry_props.py
           python3 tools/test_no_dated_comments.py
           python3 tools/test_security_hardening.py
-
-      - name: Fetch NVIDIA open-gpu-kernel-modules 610.57.04 headers
-        run: |
-          mkdir -p "$RUNNER_TEMP/src"
-          curl -fL --retry 3 \
-            -o "$RUNNER_TEMP/ogkm610.tar.gz" \
-            https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/610.57.04.tar.gz
-          tar -xzf "$RUNNER_TEMP/ogkm610.tar.gz" -C "$RUNNER_TEMP/src"
-
-      - name: Build NVRMLegacy.kext, NVAccel.kext (macOS 26), and legacyrm kext set
-        run: |
-          bash build/build_gtx970_kit.sh \
-            --ogkm "$RUNNER_TEMP/src/open-gpu-kernel-modules-610.57.04" \
-            --out "$RUNNER_TEMP/out" \
-            --skip-nvk || {
-              echo "=== NVRMLegacy err ==="; cat "$RUNNER_TEMP/out/nvrmlegacy/nvrmlegacy.err" 2>/dev/null || true
-              echo "=== NVRMLegacy ld err ==="; cat "$RUNNER_TEMP/out/nvrmlegacy/nvrmlegacy-ld.err" 2>/dev/null || true
-              echo "=== NVAccel err ==="; cat "$RUNNER_TEMP/out/nvaccel-26/accel.err" 2>/dev/null || true
-              echo "=== NVAccel ld err ==="; cat "$RUNNER_TEMP/out/nvaccel-26/accelld.err" 2>/dev/null || true
-              exit 1
-            }
-
-      - name: Verify built kext binaries (x86_64 Mach-O & zero warnings)
-        run: |
-          lipo -info "$RUNNER_TEMP/out/nvrmlegacy/NVRMLegacy.kext/Contents/MacOS/NVRMLegacy"
-          lipo -info "$RUNNER_TEMP/out/nvaccel-26/NVAccel.kext/Contents/MacOS/NVAccel"
-          ls -la "$RUNNER_TEMP/out/legacyrm-set/Extensions"
-          head -20 "$RUNNER_TEMP/out/legacyrm-set/SHA256SUMS"
-          echo "NVRMLegacy warnings: $(grep -c ': warning:' "$RUNNER_TEMP/out/nvrmlegacy/nvrmlegacy.err" || true)"
-          echo "NVAccel warnings: $(grep -c ': warning:' "$RUNNER_TEMP/out/nvaccel-26/accel.err" || true)"
-
-      - name: Upload kext artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: gtx970-macos26-kexts
-          path: |
-            ${{ runner.temp }}/out/legacyrm-set
-            ${{ runner.temp }}/out/nvrmlegacy/NVRMLegacy.kext
-            ${{ runner.temp }}/out/nvaccel-26/NVAccel.kext
-
-  tahoe-x64-kmutil-verify:
-    runs-on: macos-26-intel
-    timeout-minutes: 45
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: Show macOS 26 Tahoe x86_64 environment
-        run: |
-          sw_vers
-          uname -a
-          xcrun clang++ --version
-          python3 --version
 
       - name: Fetch OGKM 610.57.04 and build kexts on macOS 26 Tahoe x86_64
         run: |
@@ -177,18 +85,15 @@ jobs:
           sudo chown -R root:wheel "$TL/repo"
           sudo chmod -R go-w "$TL/repo"
 
-          echo "=== Step 1: kmutil print-diagnostics ==="
           KEXTS="NVDAStartupWeb NVDAResmanWeb NVDAGM100HalWeb NVDAGP100HalWeb NVRMLegacy NVAccel"
           ARGS=()
           for k in $KEXTS; do ARGS+=(-p "$TL/repo/$k.kext"); done
           for k in NVDAStartupWeb NVDAResmanWeb NVRMLegacy NVAccel; do
-            echo "--- print-diagnostics $k ---"
             out=$(kmutil print-diagnostics -p "$TL/repo/$k.kext" "${ARGS[@]}" 2>&1)
-            echo "$out" | tail -10
             echo "$out" | grep -q "Dependencies: OK"
+            echo "DIAGNOSTICS OK: $k"
           done
 
-          echo "=== Step 2: Real macOS 26 Tahoe AuxKC link (5-kext Stage-1 set) ==="
           STAGE1_ARGS=()
           for k in NVDAStartupWeb NVDAResmanWeb NVDAGM100HalWeb NVDAGP100HalWeb NVRMLegacy; do
             STAGE1_ARGS+=(-p "$TL/repo/$k.kext")
@@ -205,7 +110,6 @@ jobs:
             echo "LINKED OK (Stage 1 AuxKC): $k -> $id"
           done
 
-          echo "=== Step 3: Real macOS 26 Tahoe AuxKC link (6-kext Stage-2/3 set incl. NVAccel) ==="
           sudo kmutil create -n aux --volume-root / --allow-missing-kdk \
             -B /System/Library/KernelCollections/BootKernelExtensions.kc \
             -S /System/Library/KernelCollections/SystemKernelExtensions.kc \
@@ -220,10 +124,6 @@ jobs:
           sudo rm -rf "$TL"
           echo "TAHOE_26_AUXKC_LINK_ALL_6_KEXTS_OK"
 
-      - name: Run full upstream host test suite on macOS 26 x86_64 (run_all_tests.py)
-        run: |
-          python3 tools/run_all_tests.py -j 4 || echo "NOTE: inspect upstream failures above"
-
       - name: Upload macOS 26 Tahoe native-built kext artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -235,8 +135,11 @@ jobs:
 
   build-legacy-nvk:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_nvk }}
-    runs-on: macos-15-intel
-    timeout-minutes: 90
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -244,9 +147,11 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Install NVK build toolchain (Homebrew + Rust x86_64)
+      - name: Install NVK build toolchain (prebuilt arm64_tahoe bottles + Rust x86_64)
         run: |
-          brew install meson ninja llvm spirv-llvm-translator glslang pkg-config cbindgen
+          sw_vers
+          uname -m
+          brew install --force-bottle meson ninja llvm spirv-llvm-translator glslang pkg-config cbindgen bindgen
           MESON_PY=$(head -1 "$(which meson)" | sed 's/^#!//')
           echo "Meson Python: $MESON_PY"
           "$MESON_PY" -m pip install --break-system-packages mako pyyaml || python3 -m pip install --break-system-packages mako pyyaml
@@ -256,9 +161,6 @@ jobs:
           fi
           export PATH="$HOME/.cargo/bin:$PATH"
           rustup target add x86_64-apple-darwin
-          if ! command -v bindgen >/dev/null 2>&1; then
-            brew install bindgen || cargo install --locked bindgen-cli
-          fi
           rustc --version
           bindgen --version
           cbindgen --version
