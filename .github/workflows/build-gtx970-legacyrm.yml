@@ -212,11 +212,13 @@ jobs:
           SDK=$(xcrun --show-sdk-path)
           ENV="$RUNNER_TEMP/nvk-env"
 
-          # Symlink only the host build tools so /usr/bin/clang (Apple Clang) stays the active compiler for -arch x86_64
-          SHIM="$RUNNER_TEMP/nvk-bin"
+          # Keep Apple Xcode clang/ar/strip ahead of conda-forge's clang, while letting conda-forge
+          # binaries (pkg-config, cmake, meson, llvm-config, llvm-spirv, glslangValidator) run directly
+          # from $ENV/bin so their macOS @loader_path/../lib rpaths remain intact.
+          SHIM="$RUNNER_TEMP/apple-cc-shim"
           mkdir -p "$SHIM"
-          for tool in meson ninja pkg-config python3 glslangValidator llvm-spirv llvm-config cmake; do
-            [ -x "$ENV/bin/$tool" ] && ln -sf "$ENV/bin/$tool" "$SHIM/$tool"
+          for tool in clang clang++ cc c++ ar strip ld; do
+            ln -sf "/usr/bin/$tool" "$SHIM/$tool"
           done
 
           SYSROOT="$RUNNER_TEMP/sysroot"
@@ -234,7 +236,8 @@ jobs:
           Cflags:
           EOF
 
-          export NVK_PATH="$SHIM:$HOME/.cargo/bin"
+          export NVK_PATH="$SHIM:$ENV/bin:$HOME/.cargo/bin"
+          export PKG_CONFIG="$ENV/bin/pkg-config"
           export PKG_CONFIG_PATH="$ENV/lib/pkgconfig"
           export CMAKE_PREFIX_PATH="$ENV"
           export DYLD_FALLBACK_LIBRARY_PATH="$ENV/lib"
@@ -243,6 +246,11 @@ jobs:
           export NVK_FLOOR="15.0"
           export NVK_EXTRA_PATCHES="nvk-legacy-rm nvk-legacy-maxwell nvk-copy-up nvk-copy-back nvk-load-cache"
           export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $SDK"
+
+          PATH="$NVK_PATH:$PATH" clang --version | head -2
+          PATH="$NVK_PATH:$PATH" pkg-config --version
+          PATH="$NVK_PATH:$PATH" pkg-config --libs --cflags LLVMSPIRVLib
+          PATH="$NVK_PATH:$PATH" cmake --version | head -1
 
           bash build/build_nvk.sh \
             "$RUNNER_TEMP/src/mesa" \
