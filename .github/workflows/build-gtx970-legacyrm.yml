@@ -155,8 +155,8 @@ jobs:
           mkdir -p "$MM_DIR/bin"
           curl -fLs https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$MM_DIR" bin/micromamba
           "$MM_DIR/bin/micromamba" create -y -p "$RUNNER_TEMP/nvk-env" -c conda-forge --override-channels \
-            llvmdev clangdev libclang spirv-llvm-translator spirv-tools glslang \
-            meson ninja pkg-config python=3.12 mako pyyaml cmake
+            "llvmdev=22.*" "clangdev=22.*" "libclang=22.*" "libllvmspirv=22.*" "llvm-spirv=22.*" \
+            spirv-tools glslang meson ninja pkg-config python=3.12 mako pyyaml cmake
 
           ENV="$RUNNER_TEMP/nvk-env"
           echo "=== Installed conda-forge versions ==="
