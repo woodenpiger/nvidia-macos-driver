@@ -135,11 +135,8 @@ jobs:
 
   build-legacy-nvk:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_nvk }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 60
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-      HOMEBREW_NO_INSTALL_CLEANUP: '1'
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -147,28 +144,46 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Install NVK build toolchain (prebuilt arm64_tahoe bottles + Rust x86_64)
+      - name: Install prebuilt osx-64 LLVM/SPIRV/Meson via micromamba + Rust/bindgen/cbindgen
         run: |
+          set -euo pipefail
           sw_vers
           uname -m
-          brew install --force-bottle meson ninja llvm spirv-llvm-translator glslang pkg-config cbindgen bindgen
-          MESON_PY=$(head -1 "$(which meson)" | sed 's/^#!//')
-          echo "Meson Python: $MESON_PY"
-          "$MESON_PY" -m pip install --break-system-packages mako pyyaml || python3 -m pip install --break-system-packages mako pyyaml
-          python3 -m pip install --break-system-packages mako pyyaml || true
+
+          # 1. Fetch micromamba (osx-64) and install prebuilt conda-forge binaries (~30s, zero LLVM source build)
+          MM_DIR="$RUNNER_TEMP/mm"
+          mkdir -p "$MM_DIR/bin"
+          curl -fLs https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$MM_DIR" bin/micromamba
+          "$MM_DIR/bin/micromamba" create -y -p "$RUNNER_TEMP/nvk-env" -c conda-forge --override-channels \
+            llvmdev clangdev libclang spirv-llvm-translator spirv-tools glslang \
+            meson ninja pkg-config python=3.12 mako pyyaml cmake
+
+          ENV="$RUNNER_TEMP/nvk-env"
+          echo "=== Installed conda-forge versions ==="
+          "$ENV/bin/llvm-config" --version
+          "$ENV/bin/llvm-spirv" --version
+          "$ENV/bin/glslangValidator" --version | head -2
+          PKG_CONFIG_PATH="$ENV/lib/pkgconfig" "$ENV/bin/pkg-config" --modversion LLVMSPIRVLib
+
+          # 2. Ensure rustup + x86_64-apple-darwin + bindgen + cbindgen
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           fi
           export PATH="$HOME/.cargo/bin:$PATH"
           rustup target add x86_64-apple-darwin
+          if ! command -v bindgen >/dev/null 2>&1 || ! command -v cbindgen >/dev/null 2>&1; then
+            curl -L --proto '=https' --tlsv1.2 -sSf \
+              https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash || true
+          fi
+          if ! command -v bindgen >/dev/null 2>&1; then
+            cargo binstall -y bindgen-cli || cargo install --locked bindgen-cli
+          fi
+          if ! command -v cbindgen >/dev/null 2>&1; then
+            cargo binstall -y cbindgen || cargo install --locked cbindgen
+          fi
           rustc --version
           bindgen --version
           cbindgen --version
-          LLVM_PREFIX=$(brew --prefix llvm)
-          SPIRV_PREFIX=$(brew --prefix spirv-llvm-translator)
-          "$LLVM_PREFIX/bin/llvm-config" --version
-          "$SPIRV_PREFIX/bin/llvm-spirv" --version
-          PKG_CONFIG_PATH="$SPIRV_PREFIX/lib/pkgconfig:$LLVM_PREFIX/lib/pkgconfig" pkg-config --modversion LLVMSPIRVLib
 
       - name: Fetch OGKM 610.57.04 and Mesa commit from nvk/MESA_BASE
         run: |
@@ -183,9 +198,19 @@ jobs:
           git -C "$RUNNER_TEMP/src/mesa" fetch --depth 1 origin "$BASE"
           git -C "$RUNNER_TEMP/src/mesa" checkout --detach FETCH_HEAD
 
-      - name: Prepare x86_64 SDK sysroot pkg-config (zlib) and build Maxwell legacy libvulkan_nouveau.dylib
+      - name: Prepare clean tool shim & SDK sysroot and build Maxwell legacy libvulkan_nouveau.dylib
         run: |
+          set -euo pipefail
           SDK=$(xcrun --show-sdk-path)
+          ENV="$RUNNER_TEMP/nvk-env"
+
+          # Symlink only the host build tools so /usr/bin/clang (Apple Clang) stays the active compiler for -arch x86_64
+          SHIM="$RUNNER_TEMP/nvk-bin"
+          mkdir -p "$SHIM"
+          for tool in meson ninja pkg-config python3 glslangValidator llvm-spirv llvm-config cmake; do
+            [ -x "$ENV/bin/$tool" ] && ln -sf "$ENV/bin/$tool" "$SHIM/$tool"
+          done
+
           SYSROOT="$RUNNER_TEMP/sysroot"
           mkdir -p "$SYSROOT/lib/pkgconfig"
           cat > "$SYSROOT/lib/pkgconfig/zlib.pc" <<EOF
@@ -200,21 +225,24 @@ jobs:
           Libs: -lz
           Cflags:
           EOF
-          LLVM_PREFIX=$(brew --prefix llvm)
-          SPIRV_PREFIX=$(brew --prefix spirv-llvm-translator)
-          export NVK_PATH="$LLVM_PREFIX/bin:$SPIRV_PREFIX/bin:$HOME/.cargo/bin"
-          export PKG_CONFIG_PATH="$SPIRV_PREFIX/lib/pkgconfig:$LLVM_PREFIX/lib/pkgconfig"
+
+          export NVK_PATH="$SHIM:$HOME/.cargo/bin"
+          export PKG_CONFIG_PATH="$ENV/lib/pkgconfig"
+          export CMAKE_PREFIX_PATH="$ENV"
+          export DYLD_FALLBACK_LIBRARY_PATH="$ENV/lib"
+          export LIBCLANG_PATH="$ENV/lib"
           export NVK_SYSROOT="$SYSROOT"
           export NVK_FLOOR="15.0"
           export NVK_EXTRA_PATCHES="nvk-legacy-rm nvk-legacy-maxwell nvk-copy-up nvk-copy-back nvk-load-cache"
           export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $SDK"
+
           bash build/build_nvk.sh \
             "$RUNNER_TEMP/src/mesa" \
             "$RUNNER_TEMP/src/open-gpu-kernel-modules-610.57.04" \
             "$RUNNER_TEMP/nvk-out" \
             3.1 || {
               for f in "$RUNNER_TEMP/nvk-out/"*.log; do
-                [ -f "$f" ] && { echo "=== $f ==="; tail -n 80 "$f"; }
+                [ -f "$f" ] && { echo "=== $f ==="; tail -n 100 "$f"; }
               done
               exit 1
             }
