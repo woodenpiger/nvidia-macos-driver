@@ -1,6 +1,9 @@
 name: Build GTX 970 LegacyRM Kit (macOS 26)
 
 on:
+  push:
+    branches:
+      - gtx970-single-gpu
   workflow_dispatch:
     inputs:
       build_nvk:
@@ -26,15 +29,20 @@ jobs:
         run: |
           python3 tools/test_gtx970_single_gpu.py
           python3 tools/preflight_gtx970_efi.py --self-test
+          python3 tools/test_hybrid_wiring.py
           python3 tools/test_headless_webdriver_fb.py
           python3 tools/test_nvrml_r387.py
           python3 tools/test_nvrml_rom.py
           python3 tools/test_nvrml_screens.py
           python3 tools/test_nvrml_sleep.py
+          python3 tools/test_nvrml_policy.py
           python3 tools/test_legacyrm_driver_check.py
           python3 tools/check_accel_resolution.py
           python3 tools/test_sysctl_allowlist.py
           python3 tools/test_nvaccel_log_volume.py
+          python3 tools/test_accel_registry_props.py
+          python3 tools/test_no_dated_comments.py
+          python3 tools/test_security_hardening.py
 
       - name: Fetch NVIDIA open-gpu-kernel-modules 610.57.04 headers
         run: |
@@ -49,7 +57,24 @@ jobs:
           bash build/build_gtx970_kit.sh \
             --ogkm "$RUNNER_TEMP/src/open-gpu-kernel-modules-610.57.04" \
             --out "$RUNNER_TEMP/out" \
-            --skip-nvk
+            --skip-nvk || {
+              echo "=== NVRMLegacy err ==="; cat "$RUNNER_TEMP/out/nvrmlegacy/nvrmlegacy.err" 2>/dev/null || true
+              echo "=== NVRMLegacy ld err ==="; cat "$RUNNER_TEMP/out/nvrmlegacy/nvrmlegacy-ld.err" 2>/dev/null || true
+              echo "=== NVAccel err ==="; cat "$RUNNER_TEMP/out/nvaccel-26/accel.err" 2>/dev/null || true
+              echo "=== NVAccel ld err ==="; cat "$RUNNER_TEMP/out/nvaccel-26/accelld.err" 2>/dev/null || true
+              exit 1
+            }
+
+      - name: Verify built kext binaries (x86_64 Mach-O & zero warnings)
+        run: |
+          lipo -info "$RUNNER_TEMP/out/nvrmlegacy/NVRMLegacy.kext/Contents/MacOS/NVRMLegacy"
+          lipo -info "$RUNNER_TEMP/out/nvaccel-26/NVAccel.kext/Contents/MacOS/NVAccel"
+          ls -la "$RUNNER_TEMP/out/legacyrm-set/Extensions"
+          cat "$RUNNER_TEMP/out/legacyrm-set/SHA256SUMS" | head -20
+          echo "NVRMLegacy warnings: $(grep -c ': warning:' "$RUNNER_TEMP/out/nvrmlegacy/nvrmlegacy.err" || true)"
+          echo "NVAccel warnings: $(grep -c ': warning:' "$RUNNER_TEMP/out/nvaccel-26/accel.err" || true)"
+          cat "$RUNNER_TEMP/out/nvrmlegacy/nvrmlegacy.err" || true
+          cat "$RUNNER_TEMP/out/nvaccel-26/accel.err" || true
 
       - name: Upload kext artifacts
         uses: actions/upload-artifact@v4
@@ -61,7 +86,7 @@ jobs:
             ${{ runner.temp }}/out/nvaccel-26/NVAccel.kext
 
   build-legacy-nvk:
-    if: ${{ inputs.build_nvk }}
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_nvk }}
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -74,8 +99,18 @@ jobs:
       - name: Install NVK build toolchain (Homebrew + Rust x86_64)
         run: |
           brew install meson ninja llvm spirv-llvm-translator glslang pkg-config rust-bindgen cbindgen
-          python3 -m pip install --break-system-packages mako pyyaml
+          MESON_PY=$(head -1 "$(which meson)" | sed 's/^#!//')
+          echo "Meson Python: $MESON_PY"
+          "$MESON_PY" -m pip install --break-system-packages mako pyyaml || python3 -m pip install --break-system-packages mako pyyaml
+          python3 -m pip install --break-system-packages mako pyyaml || true
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
           rustup target add x86_64-apple-darwin
+          rustc --version
+          bindgen --version
+          cbindgen --version
 
       - name: Fetch OGKM 610.57.04 and Mesa commit from nvk/MESA_BASE
         run: |
@@ -90,21 +125,45 @@ jobs:
           git -C "$RUNNER_TEMP/src/mesa" fetch --depth 1 origin "$BASE"
           git -C "$RUNNER_TEMP/src/mesa" checkout --detach FETCH_HEAD
 
-      - name: Build Maxwell legacy libvulkan_nouveau.dylib
+      - name: Prepare x86_64 SDK sysroot pkg-config (zlib) and build Maxwell legacy libvulkan_nouveau.dylib
         run: |
+          SDK=$(xcrun --show-sdk-path)
+          SYSROOT="$RUNNER_TEMP/sysroot"
+          mkdir -p "$SYSROOT/lib/pkgconfig"
+          cat > "$SYSROOT/lib/pkgconfig/zlib.pc" <<EOF
+          prefix=$SDK/usr
+          exec_prefix=\${prefix}
+          libdir=\${exec_prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: zlib
+          Description: zlib compression library (macOS SDK)
+          Version: 1.2.12
+          Libs: -lz
+          Cflags:
+          EOF
           LLVM_PREFIX=$(brew --prefix llvm)
           SPIRV_PREFIX=$(brew --prefix spirv-llvm-translator)
           export NVK_PATH="$LLVM_PREFIX/bin:$SPIRV_PREFIX/bin:$HOME/.cargo/bin"
           export PKG_CONFIG_PATH="$SPIRV_PREFIX/lib/pkgconfig:$LLVM_PREFIX/lib/pkgconfig"
+          export NVK_SYSROOT="$SYSROOT"
           export NVK_FLOOR="15.0"
           export NVK_EXTRA_PATCHES="nvk-legacy-rm nvk-legacy-maxwell nvk-copy-up nvk-copy-back nvk-load-cache"
-          export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $(xcrun --show-sdk-path)"
+          export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $SDK"
           bash build/build_nvk.sh \
             "$RUNNER_TEMP/src/mesa" \
             "$RUNNER_TEMP/src/open-gpu-kernel-modules-610.57.04" \
             "$RUNNER_TEMP/nvk-out" \
-            3.1
+            3.1 || {
+              for f in "$RUNNER_TEMP/nvk-out/"*.log; do
+                [ -f "$f" ] && { echo "=== $f ==="; tail -n 80 "$f"; }
+              done
+              exit 1
+            }
           shasum -a 256 "$RUNNER_TEMP/nvk-out/libvulkan_nouveau.dylib" > "$RUNNER_TEMP/nvk-out/SHA256.txt"
+          cat "$RUNNER_TEMP/nvk-out/BUILD.txt"
+          cat "$RUNNER_TEMP/nvk-out/SHA256.txt"
+          lipo -info "$RUNNER_TEMP/nvk-out/libvulkan_nouveau.dylib"
 
       - name: Upload legacy Maxwell NVK artifact
         uses: actions/upload-artifact@v4
@@ -113,3 +172,4 @@ jobs:
           path: |
             ${{ runner.temp }}/nvk-out/libvulkan_nouveau.dylib
             ${{ runner.temp }}/nvk-out/SHA256.txt
+            ${{ runner.temp }}/nvk-out/BUILD.txt

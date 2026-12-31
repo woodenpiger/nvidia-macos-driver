@@ -1755,12 +1755,9 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         ownedDone = nvAccelHybridOwned(fb, head, src, w, h, pitch, from10, q.pitch);
     if (ownedDone) {
         OSAddAtomic64(1, &gCntHyOwned);
-    } else if (((gNmHybrid >= NMH_COPY && !q.phys && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
-                 && (srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R))
-                || nvaccel_legacy_use_dirty_copy(NVAccel::isLegacyWebFB(fb), gNvLegacyFullCopy != 0,
-                                                 q.phys != 0, dst30 != 0,
-                                                 srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R))) {
-        // another GPU's panel (nm_hybrid.h) or a 387 NVDA WC scan-out: store only the pixels that changed since the previous frame
+    } else if (gNmHybrid >= NMH_COPY && !q.phys && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
+               && (srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R)) {
+        // another GPU's panel (nm_hybrid.h): store only the pixels that changed since the previous frame
         struct nmh_shadow *sh = nvAccelHybridShadow(head, w, h);
         nvAccelHybridHome(fb, head);
         struct nmh_stats st;
@@ -1770,6 +1767,18 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         OSAddAtomic64(st.words, &gCntHyWords);
         OSAddAtomic64((SInt64)(w < spr ? w : spr) * h - st.words, &gCntHyWordsSkipped);
         if (nf == 0) ALOG("hybrid: first frame presented by copy (%u rows, %u pixels, head %u)", st.rows, st.words, head);
+    } else if (nvaccel_legacy_use_dirty_copy(NVAccel::isLegacyWebFB(fb), gNvLegacyFullCopy != 0,
+                                             q.phys != 0, dst30 != 0,
+                                             srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R)) {
+        // 387 NVDA WC scan-out: store only changed pixels into the WC aperture (debug.nvaccel_legacy_fullcopy=1 falls back below)
+        struct nmh_shadow *sh = nvAccelHybridShadow(head, w, h);
+        struct nmh_stats st;
+        if (nmh_present(sh, src, w, h, pitch, from10 ? 1 : 0, d, q.pitch, &st))
+            NVIOP_FAIL(kIOReturnBadArgument, "legacy-fb: source %ux%u pitch %u cannot be presented to a scanout of pitch %u", w, h, pitch, q.pitch);
+        const SInt64 nf = OSAddAtomic64(1, &gCntHyFrames);
+        OSAddAtomic64(st.words, &gCntHyWords);
+        OSAddAtomic64((SInt64)(w < spr ? w : spr) * h - st.words, &gCntHyWordsSkipped);
+        if (nf == 0) ALOG("legacy-fb: first frame presented by dirty copy (%u rows, %u pixels, head %u)", st.rows, st.words, head);
     } else {
     for (unsigned y = 0; y < h; y++) {
         const volatile unsigned int *sp = src + (unsigned long)y * spr;
