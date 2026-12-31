@@ -82,7 +82,7 @@ PKG_ARG=()
 bash "$REPO/package/legacyrm/legacyrm_build.sh" \
   --dest "$OUT/legacyrm-set" \
   --bridge "$OUT/nvrmlegacy/NVRMLegacy.kext" \
-  "${PKG_ARG[@]}"
+  ${PKG_ARG[@]+"${PKG_ARG[@]}"}
 
 if [ "$SKIP_NVK" = 0 ] && [ -n "$MESA" ]; then
   echo "== 5. Building Maxwell legacy NVK (libvulkan_nouveau.dylib)"

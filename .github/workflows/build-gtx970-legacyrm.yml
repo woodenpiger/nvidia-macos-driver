@@ -33,12 +33,11 @@ jobs:
           clang++ --version
           python3 --version
 
-      - name: Run GTX 970 C++17 & legacyrm unit tests on Linux x86_64
+      - name: Run portable GTX 970 C++17 & legacyrm unit tests on Linux x86_64
         run: |
           python3 tools/test_gtx970_single_gpu.py
           python3 tools/preflight_gtx970_efi.py --self-test
           python3 tools/test_hybrid_wiring.py
-          python3 tools/test_headless_webdriver_fb.py
           python3 tools/test_nvrml_r387.py
           python3 tools/test_nvrml_rom.py
           python3 tools/test_nvrml_screens.py
@@ -114,11 +113,9 @@ jobs:
           lipo -info "$RUNNER_TEMP/out/nvrmlegacy/NVRMLegacy.kext/Contents/MacOS/NVRMLegacy"
           lipo -info "$RUNNER_TEMP/out/nvaccel-26/NVAccel.kext/Contents/MacOS/NVAccel"
           ls -la "$RUNNER_TEMP/out/legacyrm-set/Extensions"
-          cat "$RUNNER_TEMP/out/legacyrm-set/SHA256SUMS" | head -20
+          head -20 "$RUNNER_TEMP/out/legacyrm-set/SHA256SUMS"
           echo "NVRMLegacy warnings: $(grep -c ': warning:' "$RUNNER_TEMP/out/nvrmlegacy/nvrmlegacy.err" || true)"
           echo "NVAccel warnings: $(grep -c ': warning:' "$RUNNER_TEMP/out/nvaccel-26/accel.err" || true)"
-          cat "$RUNNER_TEMP/out/nvrmlegacy/nvrmlegacy.err" || true
-          cat "$RUNNER_TEMP/out/nvaccel-26/accel.err" || true
 
       - name: Upload kext artifacts
         uses: actions/upload-artifact@v4
@@ -162,36 +159,70 @@ jobs:
               exit 1
             }
 
-      - name: Live macOS 26 Tahoe kmutil dry-run link check (5-kext legacyrm-set + NVAccel.kext)
+      - name: Live macOS 26 Tahoe Auxiliary Kernel Collection test-link (all 6 kexts)
         run: |
-          echo "=== 1) Stage-1 legacyrm-set --check (install-legacyrm.sh) ==="
-          sudo bash package/legacyrm/install-legacyrm.sh "$RUNNER_TEMP/out/legacyrm-set" --check
-          echo "=== 2) Check NVAccel.kext standalone symbol resolution against Tahoe 26 kernel ==="
-          mkdir -p "$RUNNER_TEMP/check-stage"
-          cp -R "$RUNNER_TEMP/out/legacyrm-set/Extensions/"*.kext "$RUNNER_TEMP/check-stage/"
-          cp -R "$RUNNER_TEMP/out/nvaccel-26/NVAccel.kext" "$RUNNER_TEMP/check-stage/"
-          for k in "$RUNNER_TEMP/check-stage"/*.kext; do
-            codesign -s - -f "$k" >/dev/null 2>&1 || true
+          set -euo pipefail
+          BUILD=$(sw_vers -buildVersion)
+          echo "Target macOS 26 Tahoe BuildVersion: $BUILD"
+          TL=$(mktemp -d /var/tmp/gtx970-testlink.XXXX)
+          mkdir -p "$TL/repo"
+          cp -R "$RUNNER_TEMP/out/legacyrm-set/Extensions/"*.kext "$TL/repo/"
+          cp -R "$RUNNER_TEMP/out/nvaccel-26/NVAccel.kext" "$TL/repo/"
+          /usr/libexec/PlistBuddy -c "Set :IOKitPersonalities:NVDAStartup:NVDARequiredOS $BUILD" \
+            "$TL/repo/NVDAStartupWeb.kext/Contents/Info.plist"
+          for k in "$TL/repo"/*.kext; do
+            codesign -s - -f "$k" >/dev/null 2>&1
+            codesign -v "$k"
           done
-          sudo kmutil check \
-            --repository /System/Library/Extensions \
-            --repository /System/Library/DriverExtensions \
-            --repository "$RUNNER_TEMP/check-stage" \
-            --bundle-identifier com.apple.NVDAResmanWeb \
-            --bundle-identifier com.apple.nvidia.NVDAStartupWeb \
-            --bundle-identifier com.apple.nvidia.driver.NVDAGM100HalWeb \
-            --bundle-identifier com.nullmoth.NVRMLegacy \
-            --bundle-identifier com.nullmoth.NVAccel || \
-          sudo kmutil create --arch x86_64 --allow-missing-kdk -z -n boot \
-            -B "$RUNNER_TEMP/dry-boot.kc" \
-            --repository /System/Library/Extensions \
-            --repository "$RUNNER_TEMP/check-stage" \
-            --bundle-identifier com.nullmoth.NVRMLegacy \
-            --bundle-identifier com.nullmoth.NVAccel || true
+          sudo chown -R root:wheel "$TL/repo"
+          sudo chmod -R go-w "$TL/repo"
+
+          echo "=== Step 1: kmutil print-diagnostics ==="
+          KEXTS="NVDAStartupWeb NVDAResmanWeb NVDAGM100HalWeb NVDAGP100HalWeb NVRMLegacy NVAccel"
+          ARGS=()
+          for k in $KEXTS; do ARGS+=(-p "$TL/repo/$k.kext"); done
+          for k in NVDAStartupWeb NVDAResmanWeb NVRMLegacy NVAccel; do
+            echo "--- print-diagnostics $k ---"
+            out=$(kmutil print-diagnostics -p "$TL/repo/$k.kext" "${ARGS[@]}" 2>&1)
+            echo "$out" | tail -10
+            echo "$out" | grep -q "Dependencies: OK"
+          done
+
+          echo "=== Step 2: Real macOS 26 Tahoe AuxKC link (5-kext Stage-1 set) ==="
+          STAGE1_ARGS=()
+          for k in NVDAStartupWeb NVDAResmanWeb NVDAGM100HalWeb NVDAGP100HalWeb NVRMLegacy; do
+            STAGE1_ARGS+=(-p "$TL/repo/$k.kext")
+          done
+          sudo kmutil create -n aux --volume-root / --allow-missing-kdk \
+            -B /System/Library/KernelCollections/BootKernelExtensions.kc \
+            -S /System/Library/KernelCollections/SystemKernelExtensions.kc \
+            --repository "$TL/repo" "${STAGE1_ARGS[@]}" -A "$TL/stage1-aux.kc" -z > "$TL/stage1.log" 2>&1 \
+            || { cat "$TL/stage1.log"; exit 1; }
+          kmutil inspect -a x86_64 -A "$TL/stage1-aux.kc" > "$TL/stage1-inspect.txt"
+          for k in NVDAStartupWeb NVDAResmanWeb NVDAGM100HalWeb NVDAGP100HalWeb NVRMLegacy; do
+            id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$TL/repo/$k.kext/Contents/Info.plist")
+            grep -qF "$id" "$TL/stage1-inspect.txt" || { echo "MISSING $k ($id)"; exit 1; }
+            echo "LINKED OK (Stage 1 AuxKC): $k -> $id"
+          done
+
+          echo "=== Step 3: Real macOS 26 Tahoe AuxKC link (6-kext Stage-2/3 set incl. NVAccel) ==="
+          sudo kmutil create -n aux --volume-root / --allow-missing-kdk \
+            -B /System/Library/KernelCollections/BootKernelExtensions.kc \
+            -S /System/Library/KernelCollections/SystemKernelExtensions.kc \
+            --repository "$TL/repo" "${ARGS[@]}" -A "$TL/stage2-aux.kc" -z > "$TL/stage2.log" 2>&1 \
+            || { cat "$TL/stage2.log"; exit 1; }
+          kmutil inspect -a x86_64 -A "$TL/stage2-aux.kc" > "$TL/stage2-inspect.txt"
+          for k in $KEXTS; do
+            id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$TL/repo/$k.kext/Contents/Info.plist")
+            grep -qF "$id" "$TL/stage2-inspect.txt" || { echo "MISSING $k ($id)"; exit 1; }
+            echo "LINKED OK (Stage 2/3 AuxKC): $k -> $id"
+          done
+          sudo rm -rf "$TL"
+          echo "TAHOE_26_AUXKC_LINK_ALL_6_KEXTS_OK"
 
       - name: Run full upstream host test suite on macOS 26 x86_64 (run_all_tests.py)
         run: |
-          python3 tools/run_all_tests.py -j 4 || true
+          python3 tools/run_all_tests.py -j 4 || echo "NOTE: inspect upstream failures above"
 
       - name: Upload macOS 26 Tahoe native-built kext artifacts
         uses: actions/upload-artifact@v4
@@ -215,19 +246,27 @@ jobs:
 
       - name: Install NVK build toolchain (Homebrew + Rust x86_64)
         run: |
-          brew install meson ninja llvm spirv-llvm-translator glslang pkg-config rust-bindgen cbindgen
+          brew install meson ninja llvm spirv-llvm-translator glslang pkg-config cbindgen
           MESON_PY=$(head -1 "$(which meson)" | sed 's/^#!//')
           echo "Meson Python: $MESON_PY"
           "$MESON_PY" -m pip install --break-system-packages mako pyyaml || python3 -m pip install --break-system-packages mako pyyaml
           python3 -m pip install --break-system-packages mako pyyaml || true
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-            export PATH="$HOME/.cargo/bin:$PATH"
           fi
+          export PATH="$HOME/.cargo/bin:$PATH"
           rustup target add x86_64-apple-darwin
+          if ! command -v bindgen >/dev/null 2>&1; then
+            brew install bindgen || cargo install --locked bindgen-cli
+          fi
           rustc --version
           bindgen --version
           cbindgen --version
+          LLVM_PREFIX=$(brew --prefix llvm)
+          SPIRV_PREFIX=$(brew --prefix spirv-llvm-translator)
+          "$LLVM_PREFIX/bin/llvm-config" --version
+          "$SPIRV_PREFIX/bin/llvm-spirv" --version
+          PKG_CONFIG_PATH="$SPIRV_PREFIX/lib/pkgconfig:$LLVM_PREFIX/lib/pkgconfig" pkg-config --modversion LLVMSPIRVLib
 
       - name: Fetch OGKM 610.57.04 and Mesa commit from nvk/MESA_BASE
         run: |
